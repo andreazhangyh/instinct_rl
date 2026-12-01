@@ -104,8 +104,19 @@ class WasabiAlgoMixin:
 
         actor_state = infos["observations"][self.actor_state_key]
         reference_state = infos["observations"][self.reference_state_key]
+        self._amp_valid_for_reward = infos.get("contact9_amp_valid")
+        if self._amp_valid_for_reward is not None:
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                raise NotImplementedError("Masked Contact9 AMP currently requires one GPU; DDP needs synchronized valid minibatch counts")
+            self._amp_valid_for_reward = self._amp_valid_for_reward.reshape(-1).to(
+                device=actor_state.device, dtype=torch.bool
+            )
+            if self._amp_valid_for_reward.shape != actor_state.shape[:1]:
+                raise ValueError("AMP history validity must have one entry per environment")
+            infos.setdefault("step", {})["amp_valid_fraction"] = self._amp_valid_for_reward.float().mean()
         self.amp_transition.actor_states = actor_state
         self.amp_transition.reference_states = reference_state
+        self.amp_transition.valid = self._amp_valid_for_reward
         if self.discriminator.is_recurrent:
             self.amp_transition.hidden_states = self.discriminator.get_hidden_states()
         self.amp_transition.dones = dones
@@ -119,7 +130,12 @@ class WasabiAlgoMixin:
     def compute_auxiliary_reward(self, obs_pack: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         super_auxilary_reward = super().compute_auxiliary_reward(obs_pack)
         actor_state = obs_pack[self.actor_state_key]
-        disc = self.discriminator(actor_state).detach()
+        valid = getattr(self, "_amp_valid_for_reward", None)
+        selected_state = actor_state if valid is None else actor_state[valid]
+        if selected_state.shape[0] == 0:
+            super_auxilary_reward["discriminator_reward"] = actor_state.new_zeros((actor_state.shape[0], 1))
+            return super_auxilary_reward
+        disc = self.discriminator(selected_state).detach()
         if self.discriminator_reward_type == "log":
             # Typically discimination is the output of a direct linear layer. This is the default AMP implementation.
             reward = -torch.log(1 - torch.clamp(torch.sigmoid(disc), 1e-6, 1 - 1e-6))
@@ -129,6 +145,10 @@ class WasabiAlgoMixin:
         elif self.discriminator_reward_type == "wasserstein":
             # Copied from WASABI, not sure if this is correct. This assumes disc is the output of a direct linear layer.
             reward = disc
+        if valid is not None:
+            full_reward = reward.new_zeros((actor_state.shape[0], *reward.shape[1:]))
+            full_reward[valid] = reward
+            reward = full_reward
         super_auxilary_reward["discriminator_reward"] = reward
         return super_auxilary_reward
 
@@ -143,19 +163,35 @@ class WasabiAlgoMixin:
             )
         else:
             amp_generator = self.amp_storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
-        num_updates = self.num_learning_epochs * self.num_mini_batches
+        expected_updates = self.num_learning_epochs * self.num_mini_batches
+        num_updates = 0
+        amp_losses, amp_stats = dict(), dict()
         for amp_minibatch in amp_generator:
             losses, _, stats = self.compute_amp_losses(amp_minibatch)
 
             loss = 0.0
             for k, v in losses.items():
-                loss += getattr(self, k + "_coef", 1.0) * v
-                mean_losses[k] = mean_losses[k] + v.detach() / num_updates
-            mean_losses["amp_total_loss"] = mean_losses["amp_total_loss"] + loss.detach() / num_updates
+                # Keep the historical log name while using its configured coefficient.
+                coef = (
+                    self.discriminator_logit_weight_decay_coef
+                    if k == "logit_weight_decay"
+                    else getattr(self, k + "_coef", 1.0)
+                )
+                loss += coef * v
+                amp_losses[k] = amp_losses.get(k, 0) + v.detach()
+            amp_losses["amp_total_loss"] = amp_losses.get("amp_total_loss", 0) + loss.detach()
             for k, v in stats.items():
-                average_stats[k] = average_stats[k] + v.detach() / num_updates
+                amp_stats[k] = amp_stats.get(k, 0) + v.detach()
 
             self.wasabi_gradient_step(loss, average_stats)
+            num_updates += 1
+
+        for k, value in amp_losses.items():
+            mean_losses[k] = mean_losses[k] + value / max(num_updates, 1)
+        for k, value in amp_stats.items():
+            average_stats[k] = average_stats[k] + value / max(num_updates, 1)
+        average_stats["amp_discriminator_updates"] = torch.tensor(float(num_updates), device=self.device)
+        average_stats["amp_expected_updates"] = torch.tensor(float(expected_updates), device=self.device)
 
         if self.discriminator.normalizer is not None:
             self.discriminator.normalizer.sync_across_processes()
@@ -165,6 +201,7 @@ class WasabiAlgoMixin:
 
     def compute_amp_losses(self, amp_minibatch: AmpStorage.MiniBatch):
         losses, stats, inter_vars = dict(), dict(), dict()
+        self._amp_gradient_stats = {}
 
         # discriminator must compute the discriminator during act()
         # TODO: run recurrent discriminator.
@@ -215,6 +252,10 @@ class WasabiAlgoMixin:
         losses["logit_weight_decay"] = logit_weight_decay_loss
         stats["discriminator_actor"] = actor_d.mean()
         stats["discriminator_reference"] = reference_d.mean()
+        stats["discriminator_actor_std"] = actor_d.std(unbiased=False)
+        stats["discriminator_reference_std"] = reference_d.std(unbiased=False)
+        stats["discriminator_output_gap"] = reference_d.mean() - actor_d.mean()
+        stats.update(self._amp_gradient_stats)
 
         return losses, inter_vars, stats
 
@@ -277,6 +318,12 @@ class WasabiAlgoMixin:
             only_inputs=True,
         )[0]
 
+        if combined_states.ndim == 2 and combined_states.shape[1] == 2830:
+            feature_grad = grad.detach().reshape(-1, 10, 283)
+            self._amp_gradient_stats = {
+                "amp_motion_input_gradient_norm": feature_grad[..., :67].flatten(1).norm(dim=1).mean(),
+                "amp_wrench_input_gradient_norm": feature_grad[..., 67:].flatten(1).norm(dim=1).mean(),
+            }
         return torch.clamp(grad.norm(2, dim=1) - self.discriminator_gradient_torlerance, 0).pow(2).mean()
 
     def state_dict(self):

@@ -14,6 +14,9 @@ class AmpStorage:
             self.reference_states = None
             self.hidden_states = None
             self.dones = None
+            # Separate from dones: a complete terminal history is valid, while
+            # the first incomplete histories after a reset are not.
+            self.valid = None
 
         def clear(self):
             self.__init__()
@@ -46,6 +49,8 @@ class AmpStorage:
             num_transitions_per_env, num_envs, *reference_state_shape, device=self.device
         )
         self.dones = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device).byte()
+        self.valid = torch.ones(num_transitions_per_env, num_envs, device=self.device, dtype=torch.bool)
+        self.has_valid_masks = False
 
         self.num_transitions_per_env = num_transitions_per_env
         self.num_envs = num_envs
@@ -61,6 +66,14 @@ class AmpStorage:
         self.actor_states[self.step].copy_(transition.actor_states)
         self.reference_states[self.step].copy_(transition.reference_states)
         self.dones[self.step].copy_(transition.dones.view(-1, 1))
+        if transition.valid is None:
+            self.valid[self.step].fill_(True)
+        else:
+            valid = transition.valid.reshape(-1).to(device=self.device, dtype=torch.bool)
+            if valid.shape != (self.num_envs,):
+                raise ValueError(f"AMP validity shape {valid.shape} != ({self.num_envs},)")
+            self.valid[self.step].copy_(valid)
+            self.has_valid_masks = True
         self._save_hidden_states(transition.hidden_states)
         self.step += 1
 
@@ -83,8 +96,21 @@ class AmpStorage:
 
     def clear(self):
         self.step = 0
+        self.has_valid_masks = False
 
     def mini_batch_generator(self, num_mini_batches, num_epochs=8):
+        if self.has_valid_masks:
+            # Select complete windows only. Invalid padding is never sent to
+            # the discriminator or its running normalization statistics.
+            valid_indices = torch.nonzero(self.valid[: self.step].flatten(), as_tuple=False).flatten()
+            if valid_indices.numel() == 0:
+                return
+            batches = min(num_mini_batches, valid_indices.numel())
+            for _ in range(num_epochs):
+                indices = valid_indices[torch.randperm(valid_indices.numel(), device=self.device)]
+                for selection in torch.tensor_split(indices, batches):
+                    yield self.get_minibatch_from_selection(selection // self.num_envs, selection % self.num_envs)
+            return
         batch_size = self.num_envs * self.num_transitions_per_env
         mini_batch_size = batch_size // num_mini_batches
         indices = torch.randperm(num_mini_batches * mini_batch_size, requires_grad=False, device=self.device)
@@ -102,6 +128,8 @@ class AmpStorage:
 
     # for RNNs only
     def recurrent_mini_batch_generator(self, num_mini_batches, num_epochs=8):
+        if self.has_valid_masks and not bool(self.valid[: self.step].all()):
+            raise NotImplementedError("Incomplete AMP histories require the feed-forward discriminator")
         self._padded_actor_trajectories, self._trajectory_masks = split_and_pad_trajectories(
             self.actor_states, self.dones
         )
