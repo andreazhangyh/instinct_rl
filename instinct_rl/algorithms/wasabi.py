@@ -149,7 +149,13 @@ class WasabiAlgoMixin:
 
             loss = 0.0
             for k, v in losses.items():
-                loss += getattr(self, k + "_coef", 1.0) * v
+                # Keep the historical log name while using its configured coefficient.
+                coef = (
+                    self.discriminator_logit_weight_decay_coef
+                    if k == "logit_weight_decay"
+                    else getattr(self, k + "_coef", 1.0)
+                )
+                loss += coef * v
                 mean_losses[k] = mean_losses[k] + v.detach() / num_updates
             mean_losses["amp_total_loss"] = mean_losses["amp_total_loss"] + loss.detach() / num_updates
             for k, v in stats.items():
